@@ -47,7 +47,7 @@ app.use((req, _res, next) => {
 });
 
 // Simpan raw body untuk verifikasi webhook generik, tanpa mengganggu parser JSON.
-// 8mb agar file AI maksimal 5 MB (base64 membesar ~33%) masih muat di body JSON.
+// 8mb agar file AI maksimal 3 MB (base64 membesar ~33%) masih muat di body JSON.
 app.use(express.json({
   limit: '8mb',
   verify: (req, _res, buf) => {
@@ -1260,6 +1260,11 @@ async function runGeminiWithFallback(params: {
   totalBudgetMs?: number;
   /** Batas waktu per percobaan model (opsional). */
   attemptTimeoutMs?: number;
+  /**
+   * Menilai apakah balasan model layak dipakai. Jika tidak (mis. teks kosong
+   * atau JSON terpotong), model berikutnya dicoba alih-alih langsung gagal.
+   */
+  isUsableResponse?: (response: any) => boolean;
 }) {
   const client = getAiClient();
   let lastError: any = null;
@@ -1268,6 +1273,15 @@ async function runGeminiWithFallback(params: {
     params.totalBudgetMs ?? geminiTotalBudgetMs,
     geminiTotalBudgetMs
   );
+
+  const isUsableResponse = (response: any): boolean => {
+    if (!params.isUsableResponse) return true;
+    try {
+      return params.isUsableResponse(response);
+    } catch {
+      return false;
+    }
+  };
 
   for (const model of geminiModels) {
     const elapsed = Date.now() - startedAt;
@@ -1296,6 +1310,13 @@ async function runGeminiWithFallback(params: {
         attemptTimeout,
         `Permintaan Gemini (${model})`
       );
+      if (!isUsableResponse(response)) {
+        console.warn(
+          `[Gemini Fallback] Balasan ${model} kosong/tidak valid, mencoba model berikutnya.`
+        );
+        lastError = new Error(`Balasan AI dari ${model} tidak valid.`);
+        continue;
+      }
       return { response, modelUsed: model, attempts: geminiModels.indexOf(model) + 1 };
     } catch (err: any) {
       const message = getErrorMessage(err).toLowerCase();
@@ -1320,6 +1341,13 @@ async function runGeminiWithFallback(params: {
             attemptTimeout,
             `Permintaan Gemini (${model})`
           );
+          if (!isUsableResponse(response)) {
+            console.warn(
+              `[Gemini Fallback] Balasan ulang ${model} kosong/tidak valid, mencoba model berikutnya.`
+            );
+            lastError = new Error(`Balasan AI dari ${model} tidak valid.`);
+            continue;
+          }
           return { response, modelUsed: model, attempts: geminiModels.indexOf(model) + 1 };
         } catch (retryErr: any) {
           console.warn(
@@ -4140,9 +4168,10 @@ app.post('/api/ai/metrics-extractor', authenticateUser, aiRateLimiter, async (re
   }
 
   const estimatedBytes = Buffer.byteLength(base64Data, 'base64');
-  if (estimatedBytes > 5 * 1024 * 1024) {
+  if (estimatedBytes > 3 * 1024 * 1024) {
     res.status(413).json({
-      error: 'Ukuran file terlalu besar. Maksimal 5 MB. Kompres file sebelum mengunggah.',
+      error:
+        'Ukuran file terlalu besar. Maksimal 3 MB agar aman dikirim ke layanan AI. Kompres file sebelum mengunggah.',
     });
     return;
   }
@@ -4320,12 +4349,33 @@ Pastikan semua nilai numerik adalah angka asli dari gambar/video. Jika informasi
       ],
       config: {
         responseMimeType: 'application/json',
+        // Matikan "thinking" agar JSON tidak terpotong oleh token penalaran.
+        // Model yang menolak konfigurasi ini otomatis diulang tanpa thinking.
+        thinkingConfig: { thinkingBudget: 0 },
+      },
+      isUsableResponse: (candidate) => {
+        const text = extractGeminiText(candidate);
+        if (!text) return false;
+        try {
+          const parsed = parseJsonSafely(text);
+          return Boolean(parsed) && typeof parsed === 'object' && !Array.isArray(parsed);
+        } catch {
+          return false;
+        }
       },
     });
 
     const responseText = extractGeminiText(response);
+    const finishReason = String((response as any)?.candidates?.[0]?.finishReason || '').trim();
     if (!responseText) {
-      throw new Error('Layanan AI tidak mengembalikan hasil analisis. Coba gunakan file yang lebih kecil.');
+      throw new Error(
+        `Layanan AI tidak mengembalikan hasil analisis${finishReason ? ` (finish=${finishReason})` : ''}. Coba gunakan file yang lebih kecil.`
+      );
+    }
+    if (finishReason && finishReason !== 'STOP') {
+      console.warn(
+        `[Gemini Metrics] finishReason=${finishReason} model=${modelUsed} tokens=${(response as any)?.usageMetadata?.totalTokenCount ?? 'n/a'}`
+      );
     }
 
     const parsedMetrics = parseJsonSafely(responseText);
@@ -4356,15 +4406,34 @@ Pastikan semua nilai numerik adalah angka asli dari gambar/video. Jika informasi
     await refundQuota(user.id, quotaRes.licenseId, quotaRes.logId, 'metrics_extractor');
 
     const errMessage = err instanceof Error ? err.message : String(err);
+    const normalized = errMessage.toLowerCase();
     const isOverloaded =
-      errMessage.includes('503') ||
-      errMessage.includes('high demand') ||
-      errMessage.includes('UNAVAILABLE');
+      normalized.includes('503') ||
+      normalized.includes('high demand') ||
+      normalized.includes('unavailable') ||
+      normalized.includes('overloaded');
+    const isTimeout =
+      normalized.includes('batas waktu') ||
+      normalized.includes('timeout') ||
+      normalized.includes('timed out') ||
+      normalized.includes('aborted');
+    const isUnreadable =
+      normalized.includes('json') ||
+      normalized.includes('tidak dapat dibaca') ||
+      normalized.includes('tidak mengembalikan hasil');
+
+    const baseMessage = isOverloaded
+      ? 'Layanan AI sedang ramai. Tunggu beberapa detik, lalu klik Ekstrak sekali lagi.'
+      : isTimeout
+        ? 'Analisis AI melewati batas waktu. Coba unggah gambar yang lebih kecil atau potong bagian pentingnya.'
+        : isUnreadable
+          ? 'AI tidak mengembalikan data yang bisa dibaca. Coba unggah tangkapan layar yang lebih jelas atau lebih kecil.'
+          : 'Gagal memproses gambar insight. Coba lagi dengan gambar yang lebih kecil dan lebih jelas.';
 
     res.status(500).json({
-      error: isOverloaded
-        ? 'Layanan AI sedang mengalami lonjakan antrian sementara. Kredit AI Anda telah dikembalikan otomatis. Silakan coba klik sekali lagi.'
-        : 'Gagal memproses gambar insight. Kredit AI Anda telah dikembalikan secara otomatis.',
+      error: baseMessage,
+      // Detail teknis hanya untuk pengembangan; jangan bocorkan ke produksi.
+      ...(process.env.NODE_ENV === 'production' ? {} : { details: errMessage.slice(0, 400) }),
     });
   }
 });

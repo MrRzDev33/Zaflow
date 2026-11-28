@@ -57,6 +57,26 @@ async function parseBody(response: Response, url: string): Promise<any> {
   try {
     return JSON.parse(text);
   } catch {
+    // Platform hosting (mis. Vercel) menolak body yang terlalu besar dengan
+    // 413 dan halaman teks biasa, bukan JSON. Beri pesan yang bisa ditindak.
+    if (response.status === 413) {
+      throw new ApiError(
+        'File terlalu besar untuk dikirim ke server. Kompres gambar hingga di bawah 3 MB, lalu coba lagi.',
+        413,
+        'HTTP'
+      );
+    }
+
+    // Gateway timeout sering muncul sebagai HTML saat pemrosesan AI melewati
+    // batas waktu function, sehingga pengguna perlu diarahkan untuk mencoba lagi.
+    if (response.status === 502 || response.status === 504) {
+      throw new ApiError(
+        'Server membutuhkan waktu terlalu lama untuk memproses permintaan. Coba lagi dengan file yang lebih kecil.',
+        response.status,
+        'HTTP'
+      );
+    }
+
     throw new ApiError(
       buildInvalidJsonMessage(url, response.status, contentType, text),
       response.status,

@@ -48,8 +48,16 @@ interface AiMetricsExtractorViewProps {
 
 type ExtractorMode = 'post' | 'account';
 
-/** Batas file yang dikirim ke AI. */
-const MAX_FILE_BYTES = 5 * 1024 * 1024;
+/**
+ * Batas file yang dikirim ke AI. Deployment Vercel membatasi body request
+ * 4,5 MB, sedangkan base64 menambah ukuran ±33%. Karena itu file dibatasi
+ * 3 MB agar payload tetap aman (termasuk untuk video).
+ */
+const MAX_FILE_BYTES = 3 * 1024 * 1024;
+/** Target setelah kompresi, menyisakan ruang untuk amplop JSON. */
+const COMPRESS_TARGET_BYTES = Math.round(2.4 * 1024 * 1024);
+/** Gambar di atas ukuran ini selalu dikompres agar payload tetap kecil. */
+const AUTO_COMPRESS_BYTES = Math.round(1.5 * 1024 * 1024);
 /** Batas input gambar sebelum dikompres (agar canvas tidak kehabisan memori). */
 const MAX_IMAGE_INPUT_BYTES = 40 * 1024 * 1024;
 
@@ -77,7 +85,8 @@ function canvasToBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob 
 
 /**
  * Kompresi gambar di browser (tanpa upload ke storage) memakai canvas.
- * Ukuran dan kualitas diturunkan bertahap sampai berada di bawah 5 MB.
+ * Ukuran dan kualitas diturunkan bertahap sampai berada di bawah target agar
+ * payload request tetap di bawah batas body hosting.
  */
 async function compressImageFile(file: File): Promise<File> {
   const dataUrl = await readFileAsDataUrl(file);
@@ -107,7 +116,7 @@ async function compressImageFile(file: File): Promise<File> {
     context.drawImage(image, 0, 0, width, height);
 
     blob = await canvasToBlob(canvas, quality);
-    if (blob && blob.size <= MAX_FILE_BYTES) break;
+    if (blob && blob.size <= COMPRESS_TARGET_BYTES) break;
 
     if (quality > 0.6) {
       quality = Math.max(0.6, Number((quality - 0.1).toFixed(2)));
@@ -119,7 +128,7 @@ async function compressImageFile(file: File): Promise<File> {
 
   if (!blob) throw new Error('Kompresi gambar gagal.');
   if (blob.size > MAX_FILE_BYTES) {
-    throw new Error('Gambar masih melebihi 5 MB setelah dikompres. Coba potong area pentingnya.');
+    throw new Error('Gambar masih melebihi 3 MB setelah dikompres. Coba potong area pentingnya.');
   }
 
   const baseName = file.name.replace(/\.[^.]+$/, '') || 'screenshot';
@@ -131,6 +140,131 @@ async function compressImageFile(file: File): Promise<File> {
 
 function currentMonth(): string {
   return new Date().toISOString().slice(0, 7);
+}
+
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 1,
+  januari: 1,
+  january: 1,
+  feb: 2,
+  februari: 2,
+  february: 2,
+  mar: 3,
+  maret: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  mei: 5,
+  may: 5,
+  jun: 6,
+  juni: 6,
+  june: 6,
+  jul: 7,
+  juli: 7,
+  july: 7,
+  agu: 8,
+  agt: 8,
+  agustus: 8,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  okt: 10,
+  oktober: 10,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  des: 12,
+  desember: 12,
+  dec: 12,
+  december: 12,
+};
+
+/**
+ * Menormalkan angka hasil AI yang kadang berupa string, mis. "125.430",
+ * "12,5%", atau "1,2 rb". Nilai bukan angka dikembalikan sebagai 0.
+ */
+function parseAiNumber(value: unknown): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : 0;
+  }
+  if (typeof value !== 'string') return 0;
+
+  const raw = value.toLowerCase().trim();
+  if (!raw) return 0;
+
+  // Dukung singkatan jumlah dari screenshot, mis. "1,2 rb" atau "3,4 jt".
+  let multiplier = 1;
+  if (/(jt|juta|million)\b/.test(raw)) multiplier = 1_000_000;
+  else if (/(rb|ribu|thousand)\b/.test(raw) || /(^|\s)\d[\d.,]*\s*k\b/.test(raw)) {
+    multiplier = 1_000;
+  }
+
+  const negative = raw.trimStart().startsWith('-');
+  let text = raw.replace(/[^\d.,]/g, '');
+  if (!text) return 0;
+
+  const hasDot = text.includes('.');
+  const hasComma = text.includes(',');
+  if (hasDot && hasComma) {
+    // Format Indonesia: titik ribuan, koma desimal.
+    text = text.replace(/\./g, '').replace(',', '.');
+  } else if (hasDot) {
+    // "125.430" -> ribuan; "12.5" -> desimal.
+    text = /^\d{1,3}(\.\d{3})+$/.test(text) ? text.replace(/\./g, '') : text;
+  } else if (hasComma) {
+    text = /^\d{1,3}(,\d{3})+$/.test(text) ? text.replace(/,/g, '') : text.replace(',', '.');
+  }
+
+  const parsed = Number.parseFloat(text);
+  if (!Number.isFinite(parsed)) return 0;
+  return (negative ? -parsed : parsed) * multiplier;
+}
+
+/** Menormalkan bulan AI ("2026-09", "2026-9", "September 2026") ke YYYY-MM. */
+function normalizePeriodMonth(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+
+  const iso = raw.match(/(\d{4})[-/.](\d{1,2})(?:[-/.]\d{1,2})?/);
+  if (iso) {
+    const month = Number(iso[2]);
+    if (month >= 1 && month <= 12) {
+      return `${iso[1]}-${String(month).padStart(2, '0')}`;
+    }
+  }
+
+  const monthFirst = raw.match(/([A-Za-z]+)\s+(\d{4})/);
+  if (monthFirst) {
+    const month = MONTH_NAME_MAP[monthFirst[1].toLowerCase()];
+    if (month) return `${monthFirst[2]}-${String(month).padStart(2, '0')}`;
+  }
+
+  const yearFirst = raw.match(/(\d{4})\s+([A-Za-z]+)/);
+  if (yearFirst) {
+    const month = MONTH_NAME_MAP[yearFirst[2].toLowerCase()];
+    if (month) return `${yearFirst[1]}-${String(month).padStart(2, '0')}`;
+  }
+
+  return '';
+}
+
+/** Membuang nilai non-angka pada peta persentase hasil AI. */
+function normalizePercentMap(
+  value: Record<string, unknown> | null | undefined
+): TrafficSourceBreakdown | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const normalized: Record<string, number> = {};
+  let hasValue = false;
+  for (const [key, item] of Object.entries(value)) {
+    if (!/^[a-z_]+$/i.test(key)) continue;
+    const next = parseAiNumber(item);
+    normalized[key] = next;
+    if (next > 0) hasValue = true;
+  }
+  return hasValue ? (normalized as TrafficSourceBreakdown) : null;
 }
 
 function buildDetailFromExtraction(data: ExtractedMetricsData): ContentInsightsDetail {
@@ -265,7 +399,7 @@ export const AiMetricsExtractorView: React.FC<AiMetricsExtractorViewProps> = ({
     let preparedFile = file;
     const originalSize = file.size;
 
-    if (isImage && file.size > MAX_FILE_BYTES) {
+    if (isImage && file.size > AUTO_COMPRESS_BYTES) {
       if (file.size > MAX_IMAGE_INPUT_BYTES) {
         setError(
           `Ukuran gambar ${(file.size / (1024 * 1024)).toFixed(1)} MB terlalu besar untuk dikompres. Maksimal input gambar 40 MB.`
@@ -291,8 +425,8 @@ export const AiMetricsExtractorView: React.FC<AiMetricsExtractorViewProps> = ({
     if (preparedFile.size > MAX_FILE_BYTES) {
       setError(
         isVideo
-          ? `Ukuran video ${(preparedFile.size / (1024 * 1024)).toFixed(1)} MB melebihi 5 MB. Kompres atau potong video terlebih dahulu; kompresi otomatis saat ini hanya untuk gambar.`
-          : `Ukuran file ${(preparedFile.size / (1024 * 1024)).toFixed(1)} MB melebihi batas maksimal 5 MB.`
+          ? `Ukuran video ${(preparedFile.size / (1024 * 1024)).toFixed(1)} MB melebihi 3 MB. Kompres atau potong video terlebih dahulu; kompresi otomatis saat ini hanya untuk gambar.`
+          : `Ukuran file ${(preparedFile.size / (1024 * 1024)).toFixed(1)} MB melebihi batas maksimal 3 MB.`
       );
       return;
     }
@@ -375,10 +509,38 @@ export const AiMetricsExtractorView: React.FC<AiMetricsExtractorViewProps> = ({
           mimeType,
           selectedChannel
         );
+
+        const raw = result.data as Partial<ExtractedAccountData> | null | undefined;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new Error('Format hasil analisis AI tidak valid. Silakan coba lagi.');
+        }
+
+        const confidence = parseAiNumber(raw.confidence);
+        // Samakan dengan ID platform brand agar baris tidak tersimpan sebagai
+        // "Instagram" (kapital) dan tetap terbaca pada agregasi analitik.
+        const aiChannel = typeof raw.channel === 'string' ? raw.channel.trim().toLowerCase() : '';
         setAccountData({
-          ...result.data,
-          channel: result.data.channel || selectedChannel,
-          period_month: result.data.period_month || currentMonth(),
+          channel: availablePlatforms.includes(aiChannel as PlatformId)
+            ? aiChannel
+            : selectedChannel,
+          period_month: normalizePeriodMonth(raw.period_month) || currentMonth(),
+          summary: typeof raw.summary === 'string' ? raw.summary : undefined,
+          confidence: confidence > 0 ? confidence : undefined,
+          views: parseAiNumber(raw.views),
+          reach: parseAiNumber(raw.reach),
+          interactions_total: parseAiNumber(raw.interactions_total),
+          profile_visits: parseAiNumber(raw.profile_visits),
+          follows: parseAiNumber(raw.follows),
+          followers_total: parseAiNumber(raw.followers_total),
+          traffic_sources: normalizePercentMap(
+            raw.traffic_sources as Record<string, unknown> | null | undefined
+          ),
+          audience_breakdown: raw.audience_breakdown
+            ? {
+                followers: parseAiNumber(raw.audience_breakdown.followers),
+                non_followers: parseAiNumber(raw.audience_breakdown.non_followers),
+              }
+            : null,
         });
       } else {
         const result = await aiClientService.extractMetricsFromImage(
@@ -768,8 +930,8 @@ export const AiMetricsExtractorView: React.FC<AiMetricsExtractorViewProps> = ({
                     </label>
                     <span className="text-xs text-slate-500"> atau seret ke sini</span>
                     <p className="mt-1 text-[11px] text-slate-400">
-                      Gambar (JPG, PNG, WEBP) & video (MP4, WEBM, MOV) maksimal 5 MB. Gambar lebih
-                      dari 5 MB dikompres otomatis; video perlu dikompres manual.
+                      Gambar (JPG, PNG, WEBP) &amp; video (MP4, WEBM, MOV) maksimal 3 MB. Gambar di
+                      atas 1,5 MB dikompres otomatis; video perlu dikompres manual.
                     </p>
                   </div>
                 </div>

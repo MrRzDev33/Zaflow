@@ -156,6 +156,12 @@ export const aiClientService = {
     });
 
     if (!ok) {
+      if (status === 413) {
+        throw new Error(
+          'File terlalu besar untuk dikirim ke server. Kompres gambar hingga di bawah 3 MB, lalu coba lagi.'
+        );
+      }
+
       const baseMessage = result.error || result.message || `Gagal memproses gambar analitik dengan AI (HTTP ${status}).`;
       const detail = typeof result.details === 'string'
         ? result.details.replace(/key=[^&\s]+/gi, 'key=***').slice(0, 400)
@@ -163,9 +169,14 @@ export const aiClientService = {
       throw new Error(detail ? `${baseMessage} Detail: ${detail}` : baseMessage);
     }
 
+    const data = result?.data ?? result?.metrics;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      throw new Error('Format hasil analisis AI tidak valid. Silakan coba lagi.');
+    }
+
     return {
       success: result.success,
-      data: result.data || result.metrics || {},
+      data,
       remainingCredits: result.remainingCredits,
       totalCredits: result.totalCredits,
     } as ExtractMetricsResponse;
